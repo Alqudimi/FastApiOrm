@@ -3,12 +3,34 @@ FastAPI ORM - Comprehensive Changelog & Feature Documentation
 Version Overview
 
 Version Release Focus Key Features
+v0.13.0 MySQL/MariaDB Support mysql+asyncmy and mariadb+asyncmy URLs, URL validation, driver availability checks
 v0.4.0 Field Types & Aggregations Date/Time fields, ArrayField, TimestampMixin, aggregation functions
 v0.5.0 Advanced Features Hooks, indexes, JSON queries, full-text search, resilience
 v0.8.0 Development Tools CLI, factories, validation, read replicas, polymorphic relations
 v0.10.0 Query & Performance Query builder, constraints, pool management, performance tools
 v0.11.0 Monitoring & CLI Pool monitoring, health checks, enhanced CLI tools
 v0.12.0 Data Modeling Composite keys, advanced constraints
+
+## v0.13.0 — MySQL/MariaDB Support
+
+FastAPI ORM now supports **MySQL and MariaDB** through the ``asyncmy`` and
+``aiomysql`` async drivers. The core ``Database`` class already handled
+these URLs natively via SQLAlchemy once the driver was installed; this
+release adds the missing pieces that make MySQL a first-class citizen:
+
+- ``fastapi_orm.mysql_support`` module with four helpers:
+  ``is_mysql_url()``, ``get_mysql_driver()``, ``validate_mysql_url()``, and
+  ``check_mysql_driver_available()``.
+- URL validation that rejects malformed MySQL URLs, unknown driver suffixes
+  (e.g. ``mysql+unknown://``), and socket-only URLs missing a host.
+- A runtime driver-availability check that tells users exactly which package
+  to install (``pip install asyncmy``) when the driver is missing.
+- Documentation, a runnable example (``examples/mysql_example.py``), and
+  exports through the top-level ``fastapi_orm`` namespace.
+
+Drivers supported: ``mysql+asyncmy``, ``mariadb+asyncmy``, ``mysql+aiomysql``.
+All are **optional** dependencies — SQLite and PostgreSQL users pay no
+installation cost.
 
 ---
 
