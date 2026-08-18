@@ -35,6 +35,23 @@ class Database:
         
         # With query logging
         db = Database("sqlite+aiosqlite:///./app.db", echo=True, log_slow_queries=True, slow_query_threshold=0.5)
+
+        # With connection resilience (retry strategies + circuit breaker)
+        db = Database(
+            "postgresql+asyncpg://user:pass@localhost/db",
+            retry_config={
+                'strategy': 'exponential_backoff',
+                'max_attempts': 5,
+                'initial_delay': 1.0,
+                'max_delay': 30.0,
+                'jitter': True,
+                'circuit_breaker': {
+                    'failure_threshold': 5,
+                    'timeout': 60,
+                    'half_open_attempts': 2,
+                },
+            },
+        )
     """
     
     def __init__(
@@ -49,6 +66,7 @@ class Database:
         log_slow_queries: bool = False,
         slow_query_threshold: float = 1.0,
         base: Optional[Any] = None,
+        retry_config: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize database connection.
@@ -64,10 +82,19 @@ class Database:
             log_slow_queries: Log queries that exceed slow_query_threshold (default: False)
             slow_query_threshold: Threshold in seconds for slow query warnings (default: 1.0)
             base: Optional custom declarative base for testing or multi-tenancy (default: uses global Base)
+            retry_config: Optional dict configuring the retry strategy and circuit breaker,
+                used by resilient_connect(). Supported keys: strategy
+                ('fixed_delay', 'exponential_backoff', 'fibonacci_backoff',
+                'decorrelated_jitter'), max_attempts, initial_delay, max_delay,
+                exponential_base, jitter, retry_on, and circuit_breaker
+                (a nested dict with failure_threshold, timeout, half_open_attempts).
+                See fastapi_orm.RetryConfig.from_dict() for details.
         
         Note:
             Pool settings are ignored for SQLite as it uses a different pool implementation.
         """
+        from fastapi_orm.resilience import RetryConfig, CircuitBreaker, DEFAULT_RETRY_CONFIG
+
         self.database_url = database_url
         self.echo = echo
         self.pool_size = pool_size
@@ -79,6 +106,20 @@ class Database:
         self.log_slow_queries = log_slow_queries
         self.slow_query_threshold = slow_query_threshold
         self._logger = logging.getLogger("fastapi_orm.database")
+
+        # Connection resilience configuration (retry strategies + circuit breaker)
+        parsed_retry_config = RetryConfig.from_dict(retry_config) or DEFAULT_RETRY_CONFIG
+        self.retry_config: RetryConfig = parsed_retry_config
+
+        cb_config = (retry_config or {}).get("circuit_breaker") if retry_config else None
+        if cb_config:
+            self.circuit_breaker = CircuitBreaker(
+                failure_threshold=int(cb_config.get("failure_threshold", 5)),
+                timeout=cb_config.get("timeout"),
+                half_open_attempts=int(cb_config.get("half_open_attempts", 1)),
+            )
+        else:
+            self.circuit_breaker = CircuitBreaker()
         
         # Connection pool configuration
         engine_kwargs = {
