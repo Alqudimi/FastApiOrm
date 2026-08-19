@@ -1,0 +1,13 @@
+# Application runtime
+fastapi>=0.100.0
+uvicorn>=0.20.0
+python-jose[cryptography]>=3.3.0
+passlib[bcrypt]>=1.7.4
+# passlib's bcrypt backend is broken with bcrypt>=4.1
+bcrypt==4.0.1
+
+# Testing
+httpx>=0.24.0
+pytest>=7.0
+pytest-asyncio>=0.21.0
+pytest-cov>=4.0
