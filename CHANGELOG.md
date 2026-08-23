@@ -705,3 +705,16 @@ Monitoring & Operations
 3. Set up performance profiling in production
 4. Use the migration tools for safe schema changes
 
+
+
+## Unreleased
+
+### Resilience
+
+- Added configurable `RetryStrategy` values for fixed delay, exponential backoff, Fibonacci backoff, and decorrelated jitter.
+- Kept exponential backoff as the backward-compatible default and bounded calculated delays by `max_delay`.
+- Exported `CircuitBreakerOpenError` so callers can distinguish circuit-open rejections from unrelated failures.
+- Added timezone-aware UTC timestamps in the resilience module.
+- Added tests covering every strategy, delay bounds, invalid attempts, string configuration values, and jitter state propagation.
+
+See [Issue #7](https://github.com/Alqudimi/FastApiOrm/issues/7) for the original resilience proposal.

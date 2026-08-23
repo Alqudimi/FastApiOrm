@@ -18,9 +18,25 @@ Example:
 
 import asyncio
 import logging
-from typing import Callable, Optional, Type, TypeVar, Any
+import random
+from collections.abc import Callable
+from datetime import UTC, datetime
+from enum import Enum
 from functools import wraps
-from datetime import datetime, timedelta
+from typing import TypeVar
+
+
+class CircuitBreakerOpenError(RuntimeError):
+    """Raised when a circuit breaker rejects an operation."""
+
+
+class RetryStrategy(str, Enum):
+    """Supported backoff strategies for retryable operations."""
+
+    FIXED = "fixed"
+    EXPONENTIAL_BACKOFF = "exponential_backoff"
+    FIBONACCI_BACKOFF = "fibonacci_backoff"
+    DECORRELATED_JITTER = "decorrelated_jitter"
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +53,8 @@ class RetryConfig:
         max_delay: float = 10.0,
         exponential_base: float = 2.0,
         jitter: bool = True,
-        retry_on: Optional[tuple] = None
+        retry_on: tuple | None = None,
+        strategy: RetryStrategy | str = RetryStrategy.EXPONENTIAL_BACKOFF
     ):
         """
         Initialize retry configuration.
@@ -56,6 +73,7 @@ class RetryConfig:
         self.exponential_base = exponential_base
         self.jitter = jitter
         self.retry_on = retry_on
+        self.strategy = RetryStrategy(strategy)
 
 
 class CircuitBreaker:
@@ -71,8 +89,8 @@ class CircuitBreaker:
     def __init__(
         self,
         failure_threshold: int = 5,
-        recovery_timeout: Optional[float] = None,
-        timeout: Optional[float] = None,
+        recovery_timeout: float | None = None,
+        timeout: float | None = None,
         half_open_attempts: int = 1
     ):
         """
@@ -91,7 +109,7 @@ class CircuitBreaker:
         
         self.failure_count = 0
         self.success_count = 0
-        self.last_failure_time: Optional[datetime] = None
+        self.last_failure_time: datetime | None = None
         self._state = "closed"
     
     @property
@@ -120,7 +138,7 @@ class CircuitBreaker:
     def record_failure(self) -> None:
         """Record a failed operation."""
         self.failure_count += 1
-        self.last_failure_time = datetime.utcnow()
+        self.last_failure_time = datetime.now(UTC)
         
         if self.failure_count >= self.failure_threshold:
             if self._state != "open":
@@ -136,7 +154,7 @@ class CircuitBreaker:
         
         if self._state == "open":
             if self.last_failure_time:
-                time_since_failure = (datetime.utcnow() - self.last_failure_time).total_seconds()
+                time_since_failure = (datetime.now(UTC) - self.last_failure_time).total_seconds()
                 if time_since_failure >= self.recovery_timeout:
                     logger.info("Circuit breaker entering half-open state")
                     self._state = "half-open"
@@ -174,7 +192,7 @@ class CircuitBreaker:
         """Async context manager entry."""
         # Check if circuit breaker is open and update state
         if not self.can_attempt():
-            raise Exception(f"Circuit breaker is OPEN, rejecting request")
+            raise CircuitBreakerOpenError("Circuit breaker is OPEN, rejecting request")
         
         return self
     
@@ -205,8 +223,9 @@ def get_circuit_breaker() -> CircuitBreaker:
 
 async def exponential_backoff(
     attempt: int,
-    config: RetryConfig
-) -> None:
+    config: RetryConfig,
+    previous_delay: float | None = None,
+) -> float:
     """
     Calculate and wait for exponential backoff delay.
     
@@ -214,18 +233,43 @@ async def exponential_backoff(
         attempt: Current attempt number (0-based)
         config: Retry configuration
     """
-    import random
-    
-    delay = min(
-        config.initial_delay * (config.exponential_base ** attempt),
-        config.max_delay
-    )
-    
-    if config.jitter:
-        delay = delay * (0.5 + random.random())
-    
+    delay = calculate_backoff_delay(attempt, config, previous_delay)
     logger.debug(f"Waiting {delay:.2f}s before retry attempt {attempt + 1}")
     await asyncio.sleep(delay)
+    return delay
+
+
+def calculate_backoff_delay(
+    attempt: int,
+    config: RetryConfig,
+    previous_delay: float | None = None,
+) -> float:
+    """Calculate a bounded delay for the configured retry strategy.
+
+    ``attempt`` is zero-based. Decorrelated jitter uses the previous delay when
+    supplied, making it suitable for avoiding synchronized retry storms.
+    """
+    if attempt < 0:
+        raise ValueError("attempt must be non-negative")
+
+    if config.strategy is RetryStrategy.FIXED:
+        delay = config.initial_delay
+    elif config.strategy is RetryStrategy.FIBONACCI_BACKOFF:
+        first, second = 0.0, config.initial_delay
+        for _ in range(attempt):
+            first, second = second, first + second
+        delay = second
+    elif config.strategy is RetryStrategy.DECORRELATED_JITTER:
+        lower = config.initial_delay
+        upper = max(lower, (previous_delay or lower) * 3)
+        delay = random.uniform(lower, upper)
+    else:
+        delay = config.initial_delay * (config.exponential_base ** attempt)
+
+    delay = min(delay, config.max_delay)
+    if config.jitter and config.strategy is not RetryStrategy.DECORRELATED_JITTER:
+        delay *= 0.5 + random.random()
+    return min(delay, config.max_delay)
 
 
 def is_transient_error(exception: Exception) -> bool:
@@ -266,8 +310,8 @@ def is_transient_error(exception: Exception) -> bool:
 
 
 def with_retry(
-    max_attempts: Optional[int] = None,
-    config: Optional[RetryConfig] = None,
+    max_attempts: int | None = None,
+    config: RetryConfig | None = None,
     use_circuit_breaker: bool = True
 ):
     """
@@ -299,11 +343,12 @@ def with_retry(
         async def wrapper(*args, **kwargs):
             circuit_breaker = _circuit_breaker if use_circuit_breaker else None
             last_exception = None
+            previous_delay = None
             
             for attempt in range(total_attempts):
                 # Check circuit breaker
                 if circuit_breaker and not circuit_breaker.can_attempt():
-                    raise Exception(
+                    raise CircuitBreakerOpenError(
                         f"Circuit breaker is OPEN, rejecting request. "
                         f"Last failure: {circuit_breaker.last_failure_time}"
                     )
@@ -349,7 +394,9 @@ def with_retry(
                         logger.warning(
                             f"{func.__name__} failed on attempt {attempt + 1}/{total_attempts}: {e}"
                         )
-                        await exponential_backoff(attempt, retry_config)
+                        previous_delay = await exponential_backoff(
+                            attempt, retry_config, previous_delay
+                        )
                     else:
                         logger.error(
                             f"{func.__name__} failed after {total_attempts} attempts: {e}"
@@ -412,7 +459,7 @@ async def wait_for_database(
         else:
             print("Database connection timeout")
     """
-    start_time = datetime.utcnow()
+    start_time = datetime.now(UTC)
     
     while True:
         try:
@@ -422,8 +469,8 @@ async def wait_for_database(
             logger.info("Database connection established")
             return True
             
-        except Exception as e:
-            elapsed = (datetime.utcnow() - start_time).total_seconds()
+        except Exception:  # noqa: BLE001 - readiness checks must handle driver-specific errors
+            elapsed = (datetime.now(UTC) - start_time).total_seconds()
             
             if elapsed >= timeout:
                 logger.error(f"Database connection timeout after {elapsed:.1f}s")

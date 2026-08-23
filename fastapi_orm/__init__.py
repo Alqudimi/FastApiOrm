@@ -91,6 +91,8 @@ from fastapi_orm.fulltext import (
 )
 from fastapi_orm.resilience import (
     RetryConfig,
+    RetryStrategy,
+    CircuitBreakerOpenError,
     CircuitBreaker,
     get_circuit_breaker,
     with_retry,
@@ -383,6 +385,8 @@ __all__ = [
     "create_search_trigger",
     "FullTextSearchMixin",
     "RetryConfig",
+    "RetryStrategy",
+    "CircuitBreakerOpenError",
     "CircuitBreaker",
     "get_circuit_breaker",
     "with_retry",

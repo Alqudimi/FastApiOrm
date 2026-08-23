@@ -1,10 +1,13 @@
-import pytest
-import pytest_asyncio
 import asyncio
+
+import pytest
+
 from fastapi_orm.resilience import (
-    RetryConfig,
     CircuitBreaker,
-    with_retry
+    RetryConfig,
+    RetryStrategy,
+    calculate_backoff_delay,
+    with_retry,
 )
 
 
@@ -16,6 +19,36 @@ async def test_retry_config_defaults():
     assert config.initial_delay == 0.1
     assert config.max_delay == 10.0
     assert config.exponential_base == 2
+
+
+@pytest.mark.parametrize(
+    ("strategy", "attempt", "expected"),
+    [
+        (RetryStrategy.FIXED, 3, 1.0),
+        (RetryStrategy.EXPONENTIAL_BACKOFF, 3, 8.0),
+        (RetryStrategy.FIBONACCI_BACKOFF, 4, 5.0),
+    ],
+)
+def test_calculate_backoff_delay_strategies(strategy, attempt, expected):
+    config = RetryConfig(
+        initial_delay=1.0,
+        max_delay=10.0,
+        jitter=False,
+        strategy=strategy,
+    )
+    assert calculate_backoff_delay(attempt, config) == expected
+
+
+def test_calculate_backoff_delay_is_bounded_and_rejects_negative_attempt():
+    config = RetryConfig(initial_delay=2.0, max_delay=3.0, jitter=False)
+    assert calculate_backoff_delay(10, config) == 3.0
+    with pytest.raises(ValueError, match="non-negative"):
+        calculate_backoff_delay(-1, config)
+
+
+def test_retry_strategy_accepts_string_value():
+    config = RetryConfig(strategy="fixed")
+    assert config.strategy is RetryStrategy.FIXED
 
 
 @pytest.mark.asyncio
@@ -104,6 +137,19 @@ async def test_with_retry_exponential_backoff():
         delay2 = call_times[2] - call_times[1]
         
         assert delay2 > delay1
+
+
+@pytest.mark.asyncio
+async def test_decorrelated_jitter_uses_previous_delay_and_stays_bounded(monkeypatch):
+    config = RetryConfig(
+        initial_delay=1.0,
+        max_delay=4.0,
+        jitter=False,
+        strategy=RetryStrategy.DECORRELATED_JITTER,
+    )
+    monkeypatch.setattr("fastapi_orm.resilience.random.uniform", lambda lower, upper: upper)
+    assert calculate_backoff_delay(1, config, previous_delay=1.0) == 3.0
+    assert calculate_backoff_delay(2, config, previous_delay=10.0) == 4.0
 
 
 @pytest.mark.asyncio
