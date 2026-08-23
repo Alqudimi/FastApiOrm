@@ -18,13 +18,24 @@ Example:
 
 import asyncio
 import logging
-from typing import Callable, Optional, Type, TypeVar, Any
+import random
+from datetime import datetime
+from enum import Enum
 from functools import wraps
-from datetime import datetime, timedelta
+from typing import Callable, Optional, TypeVar
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar('T')
+
+
+class RetryStrategy(str, Enum):
+    """Supported delay strategies for retrying transient failures."""
+
+    FIXED = "fixed"
+    EXPONENTIAL_BACKOFF = "exponential_backoff"
+    FIBONACCI_BACKOFF = "fibonacci_backoff"
+    DECORRELATED_JITTER = "decorrelated_jitter"
 
 
 class RetryConfig:
@@ -37,7 +48,9 @@ class RetryConfig:
         max_delay: float = 10.0,
         exponential_base: float = 2.0,
         jitter: bool = True,
-        retry_on: Optional[tuple] = None
+        retry_on: Optional[tuple] = None,
+        strategy: RetryStrategy | str = RetryStrategy.EXPONENTIAL_BACKOFF,
+        circuit_breaker: Optional[dict] = None
     ):
         """
         Initialize retry configuration.
@@ -49,13 +62,21 @@ class RetryConfig:
             exponential_base: Base for exponential backoff
             jitter: Whether to add random jitter to delays
             retry_on: Tuple of exception types to retry on (if None, uses transient error detection)
+            strategy: Delay strategy used between attempts.
+            circuit_breaker: Optional CircuitBreaker keyword arguments.
         """
         self.max_attempts = max_attempts
         self.initial_delay = initial_delay
         self.max_delay = max_delay
         self.exponential_base = exponential_base
         self.jitter = jitter
-        self.retry_on = retry_on
+        self.retry_on = tuple(retry_on) if retry_on else None
+        try:
+            self.strategy = RetryStrategy(strategy)
+        except ValueError as exc:
+            valid = ", ".join(item.value for item in RetryStrategy)
+            raise ValueError(f"Unknown retry strategy {strategy!r}; choose one of: {valid}") from exc
+        self.circuit_breaker = circuit_breaker
 
 
 class CircuitBreaker:
@@ -203,6 +224,32 @@ def get_circuit_breaker() -> CircuitBreaker:
     return _circuit_breaker
 
 
+async def retry_delay(attempt: int, config: RetryConfig, previous_delay: float = 0.0) -> float:
+    """Wait using the configured strategy and return the delay used."""
+    if config.strategy == RetryStrategy.FIXED:
+        delay = config.initial_delay
+    elif config.strategy == RetryStrategy.FIBONACCI_BACKOFF:
+        first, second = config.initial_delay, config.initial_delay
+        for _ in range(attempt):
+            first, second = second, min(first + second, config.max_delay)
+        delay = min(first, config.max_delay)
+    elif config.strategy == RetryStrategy.DECORRELATED_JITTER:
+        lower = config.initial_delay
+        upper = max(lower, previous_delay * 3)
+        delay = min(config.max_delay, random.uniform(lower, upper))
+    else:
+        delay = min(
+            config.initial_delay * (config.exponential_base ** attempt),
+            config.max_delay
+        )
+        if config.jitter:
+            delay *= 0.5 + random.random()
+
+    logger.debug("Waiting %.2fs before retry attempt %d", delay, attempt + 1)
+    await asyncio.sleep(delay)
+    return delay
+
+
 async def exponential_backoff(
     attempt: int,
     config: RetryConfig
@@ -214,18 +261,7 @@ async def exponential_backoff(
         attempt: Current attempt number (0-based)
         config: Retry configuration
     """
-    import random
-    
-    delay = min(
-        config.initial_delay * (config.exponential_base ** attempt),
-        config.max_delay
-    )
-    
-    if config.jitter:
-        delay = delay * (0.5 + random.random())
-    
-    logger.debug(f"Waiting {delay:.2f}s before retry attempt {attempt + 1}")
-    await asyncio.sleep(delay)
+    await retry_delay(attempt, config)
 
 
 def is_transient_error(exception: Exception) -> bool:
@@ -295,14 +331,23 @@ def with_retry(
     total_attempts = max_tries + 1
     
     def decorator(func: Callable) -> Callable:
+        circuit_breaker = None
+        if use_circuit_breaker:
+            circuit_breaker = (
+                CircuitBreaker(**retry_config.circuit_breaker)
+                if retry_config.circuit_breaker else _circuit_breaker
+            )
+
         @wraps(func)
         async def wrapper(*args, **kwargs):
-            circuit_breaker = _circuit_breaker if use_circuit_breaker else None
             last_exception = None
+            previous_delay = 0.0
             
             for attempt in range(total_attempts):
                 # Check circuit breaker
                 if circuit_breaker and not circuit_breaker.can_attempt():
+                    if last_exception is not None:
+                        raise last_exception
                     raise Exception(
                         f"Circuit breaker is OPEN, rejecting request. "
                         f"Last failure: {circuit_breaker.last_failure_time}"
@@ -349,7 +394,9 @@ def with_retry(
                         logger.warning(
                             f"{func.__name__} failed on attempt {attempt + 1}/{total_attempts}: {e}"
                         )
-                        await exponential_backoff(attempt, retry_config)
+                        previous_delay = await retry_delay(
+                            attempt, retry_config, previous_delay
+                        )
                     else:
                         logger.error(
                             f"{func.__name__} failed after {total_attempts} attempts: {e}"
@@ -363,7 +410,11 @@ def with_retry(
     return decorator
 
 
-async def resilient_connect(database, max_attempts: int = 5) -> None:
+async def resilient_connect(
+    database,
+    max_attempts: Optional[int] = None,
+    retry_config: Optional[RetryConfig | dict] = None,
+) -> None:
     """
     Establish database connection with retry logic.
     
@@ -374,10 +425,21 @@ async def resilient_connect(database, max_attempts: int = 5) -> None:
     Example:
         from fastapi_orm import Database, resilient_connect
         
-        db = Database("postgresql+asyncpg://...")
+        db = Database("postgresql+asyncpg://...", retry_config={"max_attempts": 5})
         await resilient_connect(db)
     """
-    @with_retry(max_attempts=max_attempts)
+    configured = retry_config if retry_config is not None else getattr(database, "retry_config", None)
+    if isinstance(configured, dict):
+        configured = RetryConfig(**{
+            key: value for key, value in configured.items()
+            if key != "circuit_breaker"
+        }, circuit_breaker=configured.get("circuit_breaker"))
+    if configured is None:
+        configured = RetryConfig(max_attempts=max_attempts or 5)
+    elif max_attempts is not None:
+        configured.max_attempts = max_attempts
+
+    @with_retry(config=configured)
     async def connect():
         # Test connection
         async with database.session() as session:
@@ -422,7 +484,7 @@ async def wait_for_database(
             logger.info("Database connection established")
             return True
             
-        except Exception as e:
+        except Exception:
             elapsed = (datetime.utcnow() - start_time).total_seconds()
             
             if elapsed >= timeout:

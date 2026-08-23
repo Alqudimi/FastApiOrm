@@ -1,10 +1,14 @@
-import pytest
-import pytest_asyncio
 import asyncio
+
+import pytest
+
+from fastapi_orm.database import Database
 from fastapi_orm.resilience import (
-    RetryConfig,
     CircuitBreaker,
-    with_retry
+    RetryConfig,
+    RetryStrategy,
+    retry_delay,
+    with_retry,
 )
 
 
@@ -31,6 +35,102 @@ async def test_retry_config_custom():
     assert config.initial_delay == 0.5
     assert config.max_delay == 20.0
     assert config.exponential_base == 3
+
+
+def test_retry_config_strategies_and_validation():
+    assert RetryConfig(strategy="fixed").strategy is RetryStrategy.FIXED
+    assert RetryConfig(strategy=RetryStrategy.FIBONACCI_BACKOFF).strategy is RetryStrategy.FIBONACCI_BACKOFF
+    with pytest.raises(ValueError, match="Unknown retry strategy"):
+        RetryConfig(strategy="unknown")
+
+
+@pytest.mark.asyncio
+async def test_retry_delay_fixed(monkeypatch):
+    delays = []
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    config = RetryConfig(strategy=RetryStrategy.FIXED, initial_delay=0.25)
+    used = await retry_delay(4, config)
+
+    assert used == 0.25
+    assert delays == [0.25]
+
+
+@pytest.mark.asyncio
+async def test_retry_delay_fibonacci(monkeypatch):
+    delays = []
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    config = RetryConfig(
+        strategy=RetryStrategy.FIBONACCI_BACKOFF,
+        initial_delay=1,
+        max_delay=100,
+    )
+    await retry_delay(0, config)
+    await retry_delay(1, config)
+    await retry_delay(2, config)
+    await retry_delay(3, config)
+
+    assert delays == [1, 1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_retry_delay_decorrelated_jitter_is_bounded(monkeypatch):
+    delays = []
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr("fastapi_orm.resilience.random.uniform", lambda low, high: high)
+    config = RetryConfig(
+        strategy=RetryStrategy.DECORRELATED_JITTER,
+        initial_delay=1,
+        max_delay=5,
+    )
+    used = await retry_delay(1, config, previous_delay=2)
+
+    assert used == 5
+    assert 1 <= delays[0] <= 5
+
+
+@pytest.mark.asyncio
+async def test_with_retry_uses_configured_circuit_breaker(monkeypatch):
+    async def no_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    config = RetryConfig(
+        max_attempts=3,
+        initial_delay=0,
+        retry_on=(ConnectionError,),
+        circuit_breaker={"failure_threshold": 1, "timeout": 60},
+    )
+
+    @with_retry(config=config)
+    async def fails_once():
+        raise ConnectionError("database unavailable")
+
+    with pytest.raises(ConnectionError):
+        await fails_once()
+
+    # A configured breaker rejects subsequent calls without invoking the function.
+    with pytest.raises(Exception, match="Circuit breaker is OPEN"):
+        await fails_once()
+
+
+def test_database_accepts_retry_config():
+    database = Database(
+        "sqlite+aiosqlite:///:memory:",
+        retry_config={"strategy": "fixed", "max_attempts": 4},
+    )
+    assert database.retry_config["strategy"] == "fixed"
 
 
 @pytest.mark.asyncio
@@ -87,7 +187,7 @@ async def test_with_retry_max_retries_exceeded():
 async def test_with_retry_exponential_backoff():
     call_times = []
     
-    @with_retry(config=RetryConfig(max_attempts=3, initial_delay=0.1, exponential_base=2, retry_on=(ValueError,)), use_circuit_breaker=False)
+    @with_retry(config=RetryConfig(max_attempts=3, initial_delay=0.1, exponential_base=2, jitter=False, retry_on=(ValueError,)), use_circuit_breaker=False)
     async def failing_function():
         call_times.append(asyncio.get_event_loop().time())
         raise ValueError("Retry me")
