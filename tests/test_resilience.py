@@ -3,8 +3,10 @@ import pytest_asyncio
 import asyncio
 from fastapi_orm.resilience import (
     RetryConfig,
+    RetryStrategy,
     CircuitBreaker,
-    with_retry
+    exponential_backoff,
+    with_retry,
 )
 
 
@@ -87,7 +89,7 @@ async def test_with_retry_max_retries_exceeded():
 async def test_with_retry_exponential_backoff():
     call_times = []
     
-    @with_retry(config=RetryConfig(max_attempts=3, initial_delay=0.1, exponential_base=2, retry_on=(ValueError,)), use_circuit_breaker=False)
+    @with_retry(config=RetryConfig(max_attempts=3, initial_delay=0.1, exponential_base=2, jitter=False, retry_on=(ValueError,)), use_circuit_breaker=False)
     async def failing_function():
         call_times.append(asyncio.get_event_loop().time())
         raise ValueError("Retry me")
@@ -263,3 +265,35 @@ async def test_circuit_breaker_reset():
     
     assert breaker.state == "closed"
     assert breaker.failure_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strategy", "expected"),
+    [
+        (RetryStrategy.FIXED_DELAY, 0.1),
+        (RetryStrategy.FIBONACCI_BACKOFF, 0.2),
+    ],
+)
+async def test_retry_strategy_delay(strategy, expected):
+    config = RetryConfig(
+        initial_delay=0.1,
+        max_delay=10.0,
+        jitter=False,
+        strategy=strategy,
+    )
+    delay = await exponential_backoff(2, config)
+    assert delay == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_decorrelated_jitter_uses_previous_delay(monkeypatch):
+    config = RetryConfig(
+        initial_delay=0.1,
+        max_delay=1.0,
+        jitter=False,
+        strategy=RetryStrategy.DECORRELATED_JITTER,
+    )
+    monkeypatch.setattr("random.uniform", lambda low, high: high)
+    delay = await exponential_backoff(1, config, previous_delay=0.2)
+    assert delay == pytest.approx(0.6)
