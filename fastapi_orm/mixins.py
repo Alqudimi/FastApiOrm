@@ -1,8 +1,8 @@
 from typing import Type, TypeVar, List, Optional, Union, Dict, Any, Tuple
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
-from fastapi_orm.fields import DateTimeField
+from fastapi_orm.fields import DateTimeField, StringField
 
 T = TypeVar("T", bound="SoftDeleteMixin")
 U = TypeVar("U", bound="TimestampMixin")
@@ -43,6 +43,9 @@ class SoftDeleteMixin:
     __allow_unmapped__ = True
     
     deleted_at = DateTimeField(nullable=True)
+    deleted_by = StringField(max_length=100, nullable=True)
+    restored_by = StringField(max_length=100, nullable=True)
+    purged_at = DateTimeField(nullable=True)
     
     def __init_subclass__(cls, **kwargs):
         """Override query methods to add soft delete filtering"""
@@ -65,15 +68,43 @@ class SoftDeleteMixin:
         if original_paginate:
             cls.paginate = classmethod(SoftDeleteMixin._paginate.__func__)
     
-    async def soft_delete(self, session: AsyncSession) -> None:
-        """Mark this record as deleted"""
+    async def soft_delete(self, session: AsyncSession, deleted_by: Optional[str] = None) -> None:
+        """
+        Mark this record as soft-deleted.
+        
+        Args:
+            session: AsyncSession instance
+            deleted_by: Optional identifier of the user/system that deleted the record
+                        (e.g. user id or username) for audit tracking.
+        
+        Raises:
+            ValueError: If the record is already soft-deleted.
+        """
+        if self.deleted_at is not None:
+            raise ValueError("Record is already soft-deleted; use restore() first")
         self.deleted_at = datetime.utcnow()
+        if deleted_by is not None:
+            self.deleted_by = deleted_by
         await session.flush()
         await session.refresh(self)
     
-    async def restore(self, session: AsyncSession) -> None:
-        """Restore a soft-deleted record"""
+    async def restore(self, session: AsyncSession, restored_by: Optional[str] = None) -> None:
+        """
+        Restore a soft-deleted record (recovery).
+        
+        Args:
+            session: AsyncSession instance
+            restored_by: Optional identifier of the user/system that restored the record
+                         (e.g. user id or username) for audit tracking.
+        
+        Raises:
+            ValueError: If the record is not soft-deleted.
+        """
+        if self.deleted_at is None:
+            raise ValueError("Record is not soft-deleted; nothing to restore")
         self.deleted_at = None
+        if restored_by is not None:
+            self.restored_by = restored_by
         await session.flush()
         await session.refresh(self)
     
@@ -260,8 +291,8 @@ class SoftDeleteMixin:
         limit: Optional[int] = None, 
         offset: int = 0
     ) -> List[T]:
-        """Get all records including soft-deleted ones"""
-        query = select(cls).offset(offset)
+        """Get all records including soft-deleted ones (excludes permanently deleted)."""
+        query = select(cls).where(cls.purged_at.is_(None)).offset(offset)
         if limit:
             query = query.limit(limit)
         result = await session.execute(query)
@@ -274,8 +305,8 @@ class SoftDeleteMixin:
         limit: Optional[int] = None, 
         offset: int = 0
     ) -> List[T]:
-        """Get only soft-deleted records"""
-        query = select(cls).where(cls.deleted_at.isnot(None)).offset(offset)
+        """Get only soft-deleted records (excludes permanently deleted ones)."""
+        query = select(cls).where(cls.deleted_at.isnot(None)).where(cls.purged_at.is_(None)).offset(offset)
         if limit:
             query = query.limit(limit)
         result = await session.execute(query)
@@ -283,8 +314,78 @@ class SoftDeleteMixin:
     
     @classmethod
     def _apply_soft_delete_filter(cls, query):
-        """Helper method to apply soft delete filter to any query"""
-        return query.where(cls.deleted_at.is_(None))
+        """Helper method to apply soft delete filter to any query (also excludes permanently deleted records)."""
+        return query.where(cls.deleted_at.is_(None)).where(cls.purged_at.is_(None))
+    
+    async def permanent_delete(self, session: AsyncSession, deleted_by: Optional[str] = None) -> None:
+        """
+        Permanently delete (purge) this record from the database.
+        
+        Use this as the final step of the soft-delete lifecycle: records must first be
+        soft-deleted (and optionally restored once) before being purged. This keeps a
+        recoverable window between the original deletion and the point of no return.
+        
+        After this call the instance is expelled from the session and must not be
+        used for further database operations.
+        
+        Args:
+            session: AsyncSession instance
+            deleted_by: Optional identifier of the user/system that performed the
+                        permanent deletion (e.g. user id or username) for audit tracking.
+        
+        Raises:
+            ValueError: If the record is not soft-deleted (active records must be
+                        soft-deleted first to preserve the audit trail).
+        """
+        if self.deleted_at is None:
+            raise ValueError(
+                "Record is not soft-deleted; call soft_delete() before permanent_delete()"
+            )
+        # Record the purge metadata before removing the row
+        self.deleted_by = deleted_by if deleted_by is not None else self.deleted_by
+        self.purged_at = datetime.utcnow()
+        await session.flush()
+        # Remove the row for real
+        await session.delete(self)
+        await session.flush()
+        session.expunge(self)
+    
+    @classmethod
+    async def cleanup_deleted(
+        cls: Type[T],
+        session: AsyncSession,
+        older_than: Optional[timedelta] = None,
+        deleted_by: Optional[str] = None,
+    ) -> int:
+        """
+        Permanently purge soft-deleted records in bulk.
+        
+        Args:
+            session: AsyncSession instance
+            older_than: Optional timedelta limiting purging to records soft-deleted
+                        more than this long ago (e.g. timedelta(days=30)). When None,
+                        all soft-deleted records are purged.
+            deleted_by: Optional identifier recorded as the purge operator for audit.
+        
+        Returns:
+            The number of records permanently deleted.
+        """
+        query = select(cls).where(cls.deleted_at.isnot(None))
+        if older_than is not None:
+            cutoff = datetime.utcnow() - older_than
+            query = query.where(cls.deleted_at <= cutoff)
+        result = await session.execute(query)
+        records = list(result.scalars().all())
+        count = len(records)
+        now = datetime.utcnow()
+        for record in records:
+            record.deleted_by = deleted_by if deleted_by is not None else record.deleted_by
+            record.purged_at = now
+        await session.flush()
+        for record in records:
+            await session.delete(record)
+        await session.flush()
+        return count
 
 
 class TimestampMixin:
