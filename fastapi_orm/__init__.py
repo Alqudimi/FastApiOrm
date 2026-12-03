@@ -265,6 +265,18 @@ except ImportError:
     DistributedCache = None
     HybridCache = None
 
+# MySQL/MariaDB support (Issue #1) — soft/optional: the module itself has no
+# hard MySQL dependency, but connecting with mysql+asyncmy requires the
+# asyncmy (or aiomysql) package to be installed at runtime.
+from fastapi_orm.mysql_support import (
+    MYSQL_DRIVERS,
+    MYSQL_SCHEMES,
+    check_mysql_driver_available,
+    get_mysql_driver,
+    is_mysql_url,
+    validate_mysql_url,
+)
+
 try:
     from fastapi_orm.websocket import (
         ConnectionManager,
@@ -490,6 +502,12 @@ __all__ = [
     "check_constraint",
     "CompositeKeyMixin",
     "constraints",
+    "is_mysql_url",
+    "get_mysql_driver",
+    "validate_mysql_url",
+    "check_mysql_driver_available",
+    "MYSQL_DRIVERS",
+    "MYSQL_SCHEMES",
     "GraphQLManager",
     "create_graphql_context",
     "FileManager",
