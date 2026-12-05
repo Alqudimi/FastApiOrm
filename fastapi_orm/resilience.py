@@ -20,11 +20,21 @@ import asyncio
 import logging
 from typing import Callable, Optional, Type, TypeVar, Any
 from functools import wraps
+from enum import Enum
 from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar('T')
+
+
+class RetryStrategy(str, Enum):
+    """Supported retry delay strategies."""
+
+    FIXED_DELAY = "fixed_delay"
+    EXPONENTIAL_BACKOFF = "exponential_backoff"
+    FIBONACCI_BACKOFF = "fibonacci_backoff"
+    DECORRELATED_JITTER = "decorrelated_jitter"
 
 
 class RetryConfig:
@@ -37,7 +47,8 @@ class RetryConfig:
         max_delay: float = 10.0,
         exponential_base: float = 2.0,
         jitter: bool = True,
-        retry_on: Optional[tuple] = None
+        retry_on: Optional[tuple] = None,
+        strategy: RetryStrategy = RetryStrategy.EXPONENTIAL_BACKOFF
     ):
         """
         Initialize retry configuration.
@@ -56,6 +67,7 @@ class RetryConfig:
         self.exponential_base = exponential_base
         self.jitter = jitter
         self.retry_on = retry_on
+        self.strategy = RetryStrategy(strategy)
 
 
 class CircuitBreaker:
@@ -205,8 +217,9 @@ def get_circuit_breaker() -> CircuitBreaker:
 
 async def exponential_backoff(
     attempt: int,
-    config: RetryConfig
-) -> None:
+    config: RetryConfig,
+    previous_delay: Optional[float] = None
+) -> float:
     """
     Calculate and wait for exponential backoff delay.
     
@@ -216,16 +229,24 @@ async def exponential_backoff(
     """
     import random
     
-    delay = min(
-        config.initial_delay * (config.exponential_base ** attempt),
-        config.max_delay
-    )
-    
-    if config.jitter:
-        delay = delay * (0.5 + random.random())
-    
+    if config.strategy == RetryStrategy.FIXED_DELAY:
+        delay = config.initial_delay
+    elif config.strategy == RetryStrategy.FIBONACCI_BACKOFF:
+        first, second = 0.0, config.initial_delay
+        for _ in range(attempt):
+            first, second = second, first + second
+        delay = second
+    elif config.strategy == RetryStrategy.DECORRELATED_JITTER:
+        previous = previous_delay or config.initial_delay
+        delay = min(config.max_delay, random.uniform(config.initial_delay, previous * 3))
+    else:
+        delay = config.initial_delay * (config.exponential_base ** attempt)
+    delay = min(delay, config.max_delay)
+    if config.jitter and config.strategy != RetryStrategy.DECORRELATED_JITTER:
+        delay = min(config.max_delay, delay * (0.5 + random.random()))
     logger.debug(f"Waiting {delay:.2f}s before retry attempt {attempt + 1}")
     await asyncio.sleep(delay)
+    return delay
 
 
 def is_transient_error(exception: Exception) -> bool:
@@ -299,7 +320,7 @@ def with_retry(
         async def wrapper(*args, **kwargs):
             circuit_breaker = _circuit_breaker if use_circuit_breaker else None
             last_exception = None
-            
+            previous_delay = None
             for attempt in range(total_attempts):
                 # Check circuit breaker
                 if circuit_breaker and not circuit_breaker.can_attempt():
@@ -349,7 +370,9 @@ def with_retry(
                         logger.warning(
                             f"{func.__name__} failed on attempt {attempt + 1}/{total_attempts}: {e}"
                         )
-                        await exponential_backoff(attempt, retry_config)
+                        previous_delay = await exponential_backoff(
+                            attempt, retry_config, previous_delay
+                        )
                     else:
                         logger.error(
                             f"{func.__name__} failed after {total_attempts} attempts: {e}"
