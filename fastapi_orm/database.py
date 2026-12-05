@@ -1,10 +1,11 @@
-from typing import AsyncGenerator, Optional, Dict, Any, List
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from sqlalchemy.orm import declarative_base
-from sqlalchemy import text, event
-from contextlib import asynccontextmanager
-import time
 import logging
+import time
+from contextlib import asynccontextmanager
+from typing import Any, AsyncGenerator, Dict, List, Optional
+
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
 
@@ -49,6 +50,7 @@ class Database:
         log_slow_queries: bool = False,
         slow_query_threshold: float = 1.0,
         base: Optional[Any] = None,
+        retry_config: Optional[Any] = None,
     ):
         """
         Initialize database connection.
@@ -64,6 +66,7 @@ class Database:
             log_slow_queries: Log queries that exceed slow_query_threshold (default: False)
             slow_query_threshold: Threshold in seconds for slow query warnings (default: 1.0)
             base: Optional custom declarative base for testing or multi-tenancy (default: uses global Base)
+            retry_config: Optional RetryConfig or dictionary used by resilient_connect.
         
         Note:
             Pool settings are ignored for SQLite as it uses a different pool implementation.
@@ -78,6 +81,7 @@ class Database:
         self.base = base if base is not None else Base
         self.log_slow_queries = log_slow_queries
         self.slow_query_threshold = slow_query_threshold
+        self.retry_config = retry_config
         self._logger = logging.getLogger("fastapi_orm.database")
         
         # Connection pool configuration

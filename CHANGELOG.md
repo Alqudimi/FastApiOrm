@@ -1,5 +1,9 @@
 FastAPI ORM - Comprehensive Changelog & Feature Documentation
 
+## [Unreleased]
+
+The resilience layer now supports fixed, exponential, Fibonacci, and decorrelated-jitter retry strategies. Database instances can provide retry configuration directly, including per-decorator circuit-breaker settings.
+
 Version Overview
 
 Version Release Focus Key Features
